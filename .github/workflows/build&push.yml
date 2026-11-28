@@ -10,8 +10,6 @@ permissions:
   id-token: write
   contents: read
 
-  
-
 env:
   ACR_NAME: acrnextops
   REGISTRY: acrnextops.azurecr.io
