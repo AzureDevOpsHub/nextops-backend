@@ -1,5 +1,5 @@
 
-name: Build and Deploy Backend
+name: Build and Deploy Backend to AKS
 
 on:
   push:
@@ -19,16 +19,17 @@ env:
   NAMESPACE: nextops-ns
 
 jobs:
-  build-and-push:
+  build-and-deploy:
     runs-on: ubuntu-latest
 
     steps:
+
       # 1. Checkout source code
       - name: Checkout code
         uses: actions/checkout@v4
 
-      # 2. Azure OIDC login
-      - name: Azure login
+      # 2. Azure OIDC Login
+      - name: Azure Login
         uses: azure/login@v2
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
@@ -39,32 +40,33 @@ jobs:
       - name: Get AKS credentials
         run: |
           az aks get-credentials \
-            --resource-group ${{ env.RESOURCE_GROUP }} \
-            --name ${{ env.AKS_CLUSTER }} \
+            --resource-group $RESOURCE_GROUP \
+            --name $AKS_CLUSTER \
             --overwrite-existing
 
       # 4. Install kubelogin
       - name: Install kubelogin
         run: az aks install-cli
 
-      # 5. Configure kubelogin
+      # 5. Configure Entra authentication
       - name: Configure kubelogin
         run: kubelogin convert-kubeconfig -l azurecli
 
       # 6. Verify namespace access
       - name: Verify AKS access
-        run: kubectl get deployments -n ${{ env.NAMESPACE }}
+        run: |
+          kubectl get deployments -n $NAMESPACE
 
       # 7. Login to ACR
       - name: Login to ACR
-        run: az acr login --name ${{ env.ACR_NAME }}
+        run: az acr login --name $ACR_NAME
 
       # 8. Setup Docker Buildx
-      - name: Set up Docker Buildx
+      - name: Setup Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      # 9. Build and push backend image
-      - name: Build and push image
+      # 9. Build and push Docker image
+      - name: Build and Push Backend Image
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -75,3 +77,78 @@ jobs:
             ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      # 10. Create PostgreSQL connection URL and Secret
+      - name: Create or Update PostgreSQL Secret
+        env:
+          DB_NAME: ${{ secrets.DB_NAME }}
+          DB_USER: ${{ secrets.DB_USER }}
+          DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
+          DB_HOST: ${{ secrets.DB_HOST }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          DATABASE_URL="$(python3 - <<'PY'
+          import os
+          from urllib.parse import quote
+
+          user = quote(os.environ["DB_USER"], safe="")
+          password = quote(os.environ["DB_PASSWORD"], safe="")
+          host = os.environ["DB_HOST"]
+          database = quote(os.environ["DB_NAME"], safe="")
+
+          print(f"postgresql://{user}:{password}@{host}:5432/{database}")
+          PY
+          )"
+
+          echo "::add-mask::$DATABASE_URL"
+
+          kubectl create secret generic backend-db-secret \
+            --namespace "$NAMESPACE" \
+            --from-literal="DATABASE_URL=$DATABASE_URL" \
+            --dry-run=client -o yaml | kubectl apply -f -
+
+      # 11. Apply Backend Deployment
+      - name: Deploy Backend
+        run: |
+          kubectl apply -f ./manifest/deployment.yml
+
+      # 12. Update image with current commit SHA
+      - name: Update Backend Image
+        run: |
+          kubectl set image deployment/nextops-backend \
+            backend=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.sha }} \
+            -n $NAMESPACE
+
+      # 13. Create Backend Service
+      - name: Create Backend Service
+        run: |
+          cat <<EOF | kubectl apply -f -
+          apiVersion: v1
+          kind: Service
+          metadata:
+            name: nextops-backend-service
+            namespace: $NAMESPACE
+          spec:
+            type: ClusterIP
+            selector:
+              app: nextops-backend
+            ports:
+              - protocol: TCP
+                port: 8000
+                targetPort: 8000
+          EOF
+
+      # 14. Wait for Backend Pod
+      - name: Verify Backend Deployment
+        run: |
+          kubectl rollout status deployment/nextops-backend \
+            -n $NAMESPACE --timeout=180s
+
+      # 15. Final verification
+      - name: Check Backend Resources
+        run: |
+          kubectl get deployments -n $NAMESPACE
+          kubectl get pods -n $NAMESPACE
+          kubectl get services -n $NAMESPACE
