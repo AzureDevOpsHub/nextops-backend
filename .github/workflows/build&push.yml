@@ -1,5 +1,5 @@
 
-name: Build and Push Backend to ACR
+name: Build and Deploy Backend
 
 on:
   push:
@@ -14,28 +14,56 @@ env:
   ACR_NAME: acrnextops
   REGISTRY: acrnextops.azurecr.io
   IMAGE_NAME: nextops-backend
+  RESOURCE_GROUP: rg-nextops
+  AKS_CLUSTER: nextops-cluster
+  NAMESPACE: nextops-ns
 
 jobs:
   build-and-push:
     runs-on: ubuntu-latest
 
     steps:
+      # 1. Checkout source code
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Azure login (OIDC)
+      # 2. Azure OIDC login
+      - name: Azure login
         uses: azure/login@v2
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 
+      # 3. Get AKS credentials
+      - name: Get AKS credentials
+        run: |
+          az aks get-credentials \
+            --resource-group ${{ env.RESOURCE_GROUP }} \
+            --name ${{ env.AKS_CLUSTER }} \
+            --overwrite-existing
+
+      # 4. Install kubelogin
+      - name: Install kubelogin
+        run: az aks install-cli
+
+      # 5. Configure kubelogin
+      - name: Configure kubelogin
+        run: kubelogin convert-kubeconfig -l azurecli
+
+      # 6. Verify namespace access
+      - name: Verify AKS access
+        run: kubectl get deployments -n ${{ env.NAMESPACE }}
+
+      # 7. Login to ACR
       - name: Login to ACR
         run: az acr login --name ${{ env.ACR_NAME }}
 
+      # 8. Setup Docker Buildx
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
+      # 9. Build and push backend image
       - name: Build and push image
         uses: docker/build-push-action@v6
         with:
